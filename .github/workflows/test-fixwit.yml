@@ -5,7 +5,7 @@ on:
 permissions: {}
 jobs:
   smoke:
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 14
     steps:
       - name: Compare the signed service before and after installing the VC++ runtime
@@ -50,5 +50,9 @@ jobs:
           if (Get-Service fixwit -ErrorAction SilentlyContinue) { throw 'Service still registered' }
           if ($first -ne -1073741515) { throw 'Did not reproduce missing DLL error' }
           '@ | Set-Content compare.ps1 -Encoding ascii
-          docker run --rm --isolation=process --network=none -v "$($src.FullName):C:\fixtures:ro" mcr.microsoft.com/windows/servercore:ltsc2025 powershell.exe -NoProfile -File C:\fixtures\compare.ps1
+          if ((Get-Service docker).StartType -eq 'Disabled') { Set-Service docker -StartupType Manual }
+          Start-Service docker
+          docker version
+          docker images
+          docker run --rm --isolation=process --network=none -v "$($src.FullName):C:\fixtures:ro" mcr.microsoft.com/windows/servercore:ltsc2022 powershell.exe -NoProfile -File C:\fixtures\compare.ps1
           if ($LASTEXITCODE) { throw "Container comparison failed: $LASTEXITCODE" }
