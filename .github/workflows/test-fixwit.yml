@@ -1,0 +1,56 @@
+name: Verify FixWit 1.0.0 through WinGet
+on:
+  push:
+    branches: [test-fixwit-win-100]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate and install on a disposable Windows VM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          if (!(Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+            Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe
+          }
+          winget --version
+          if ($LASTEXITCODE) { throw "Missing WinGet" }
+          $dir = Resolve-Path ./manifest
+          $machine = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          Write-Host "Administrator:" $machine.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          $edge = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\*"
+          Get-ItemProperty $edge -ErrorAction SilentlyContinue | Select-Object name,pv | Format-Table
+          winget validate --manifest $dir
+          if ($LASTEXITCODE) { throw "Validation failed $LASTEXITCODE" }
+          winget settings --enable LocalManifestFiles
+          if ($LASTEXITCODE) { throw "Local manifest configuration failed" }
+          $uninstaller = "$env:ProgramFiles\FixWit\uninstall.exe"
+          try {
+            winget install --manifest $dir --silent --disable-interactivity --accept-package-agreements --accept-source-agreements --verbose-logs
+            $result = $LASTEXITCODE
+            Write-Host ("WinGet exit: {0} (0x{0:X8})" -f $result)
+            $logDir = "$env:LOCALAPPDATA\Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\DiagOutputDir"
+            Get-ChildItem $logDir -Filter 'WinGet-*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 | Select-String -Pattern 'ShellExecute|Installer arguments|installer returned|installer failed|installer error|installer hash|exit code' | ForEach-Object { $_.Line.Substring(0,[Math]::Min($_.Line.Length,250)) }
+            $app = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\FixWit' -ErrorAction SilentlyContinue
+            $app | Select-Object DisplayName,Publisher,DisplayVersion | Format-List
+            if ($result -ne 0) { throw "WinGet install failed" }
+            if ($app.DisplayName -ne 'FixWit' -or $app.DisplayVersion -ne '1.0.0') { throw "Missing package registration" }
+            $service = Get-Service -Name FixWit
+            $service.WaitForStatus("Running", [TimeSpan]::FromSeconds(15))
+            Write-Host "Service running"
+            winget list --name FixWit --disable-interactivity --accept-source-agreements
+          } finally {
+            if (Test-Path $uninstaller) {
+              $r = Start-Process -FilePath $uninstaller -ArgumentList '/S', "_?=$env:ProgramFiles\FixWit" -PassThru -Wait
+              Write-Host "Uninstall exit:" $r.ExitCode
+              if (Get-Service -Name FixWit -ErrorAction SilentlyContinue) { throw 'Service still installed' }
+            }
+            winget settings --disable LocalManifestFiles
+          }
