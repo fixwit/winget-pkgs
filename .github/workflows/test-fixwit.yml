@@ -1,4 +1,4 @@
-name: Verify FixWit service runtime on Windows Server Core
+name: Verify FixWit setup on Windows Server Core
 on:
   push:
     branches: [test-fixwit-win-100]
@@ -8,7 +8,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 14
     steps:
-      - name: Compare the signed service before and after installing the VC++ runtime
+      - name: Compare the signed installer before and after installing the VC++ runtime
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -19,40 +19,54 @@ jobs:
           if ((Get-FileHash vc.exe).Hash -ne $hash) { throw 'Invalid VC++ redistributable hash' }
           Invoke-WebRequest 'https://fixwit.app/download/FixWit-1.0.0-Setup.exe' -OutFile setup.exe
           if ((Get-FileHash setup.exe).Hash -ne '36BBEEDD657F28A6A8E85AAA00961F46D62841E3E552913F3FE95EB0AF9E0F02') { throw 'Invalid FixWit hash' }
-          7z e setup.exe fixwit-service.exe fixwit-app.exe
-          if ($LASTEXITCODE) { throw 'Extraction failed' }
-          if ((Get-AuthenticodeSignature .\fixwit-service.exe).Status -ne 'Valid') { throw 'Service signature invalid' }
+          Invoke-WebRequest 'https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/d12b912b-206f-4527-a4ae-0133f69b69e6/MicrosoftEdgeWebView2RuntimeInstallerX64.exe' -OutFile webview.exe
+          if ((Get-FileHash webview.exe).Hash -ne '6CC7C2C8B4B220AAC1D593AA80B1BEC425933CFC5C57F2A0156409FC13580E01') { throw 'Invalid WebView2 hash' }
+          if ((Get-AuthenticodeSignature .\setup.exe).Status -ne 'Valid') { throw 'Setup signature invalid' }
           @'
+          param([int]$WithRuntime)
           $ErrorActionPreference = 'Stop'
-          $dir = New-Item -ItemType Directory -Path "$env:ProgramFiles\FixWit"
-          Copy-Item C:\fixtures\fixwit-*.exe $dir
-          function Test-FixWitRuntime {
-            foreach ($dll in 'VCRUNTIME140.dll','MSVCP140.dll','sfc.dll') {
-              Write-Output "$dll present: $(Test-Path "$env:windir\System32\$dll")"
-            }
+          function Invoke-SetupTest($exe, $argList) {
+            $p = Start-Process $exe -ArgumentList $argList -PassThru
+            if (!$p.WaitForExit(120000)) { throw "$exe timeout" }
+            Write-Host "$exe exit: $($p.ExitCode)"
+            return $p.ExitCode
           }
-          Test-FixWitRuntime
-          $service = Join-Path $dir 'fixwit-service.exe'
-          & $service install
-          $first = $LASTEXITCODE
-          Write-Output ('Before VC++ install: {0} (0x{0:X8})' -f $first)
-          if ($first -eq 0) { & $service uninstall }
-          $vc = Start-Process C:\fixtures\vc.exe -ArgumentList '/install','/quiet','/norestart' -PassThru -Wait
-          Write-Output "VC++ installation exit: $($vc.ExitCode)"
-          Test-FixWitRuntime
-          & $service install
-          $second = $LASTEXITCODE
-          Write-Output ('After VC++ install: {0} (0x{0:X8})' -f $second)
-          if ($second -ne 0) { throw 'Service failed with VC++ installed' }
-          (Get-Service fixwit).WaitForStatus('Running',[TimeSpan]::FromSeconds(15))
-          Write-Output 'Service running'
-          & $service uninstall
-          if (Get-Service fixwit -ErrorAction SilentlyContinue) { throw 'Service still registered' }
-          if ($first -ne -1073741515) { throw 'Did not reproduce missing DLL error' }
+          if ($WithRuntime -eq 1) {
+            if ((Invoke-SetupTest C:\fixtures\vc.exe '/install /quiet /norestart') -ne 0) { throw 'VC++ installation failed' }
+          }
+          if ((Invoke-SetupTest C:\fixtures\webview.exe '/silent /install') -ne 0) { throw 'WebView2 installation failed' }
+          $wv = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}').pv
+          Write-Host "WebView2 version: $wv"
+          if (!$wv) { throw 'WebView2 runtime not installed' }
+          foreach ($dll in 'VCRUNTIME140.dll','MSVCP140.dll') {
+            Write-Host "$dll present: $(Test-Path "$env:windir\System32\$dll")"
+          }
+          $exit = Invoke-SetupTest C:\fixtures\setup.exe '/S'
+          $dir = "$env:ProgramFiles\FixWit"
+          if (!(Test-Path "$dir\fixwit-service.exe")) { throw 'No installed service binary' }
+          Write-Host "Service registered: $([bool](Get-Service fixwit -ErrorAction SilentlyContinue))"
+          if ($WithRuntime -eq 0) {
+            if ($exit -ne 2) { throw 'Did not reproduce installer exit 2' }
+            & "$dir\fixwit-service.exe" install
+            Write-Host ('Service exit: {0} (0x{0:X8})' -f $LASTEXITCODE)
+            if ($LASTEXITCODE -ne -1073741515) { throw 'Did not reproduce missing DLL error' }
+          } else {
+            if ($exit -ne 0) { throw 'Installer failed with VC++' }
+            (Get-Service fixwit).WaitForStatus('Running',[TimeSpan]::FromSeconds(15))
+            Write-Host 'Service running'
+            if ((Invoke-SetupTest "$dir\uninstall.exe" "/S _?=$dir") -ne 0) { throw 'Uninstall failed' }
+            if (Get-Service fixwit -ErrorAction SilentlyContinue) { throw 'Service still registered' }
+            Write-Host 'Service removed'
+          }
           '@ | Set-Content compare.ps1 -Encoding ascii
           if ((Get-Service docker).StartType -eq 'Disabled') { Set-Service docker -StartupType Manual }
           Start-Service docker
           docker version
           docker images
-          docker run --rm --isolation=process --network=none -v "$($src.FullName):C:\fixtures:ro" mcr.microsoft.com/windows/servercore:ltsc2022 powershell.exe -NoProfile -File C:\fixtures\compare.ps1
-          if ($LASTEXITCODE) { throw "Container comparison failed: $LASTEXITCODE" }
+          $failed = 0
+          foreach ($mode in 0,1) {
+            Write-Host "Fresh Windows container with VC++ = $mode"
+            docker run --rm --isolation=process --network=none -v "$($src.FullName):C:\fixtures:ro" mcr.microsoft.com/windows/servercore:ltsc2022 powershell.exe -NoProfile -File C:\fixtures\compare.ps1 $mode
+            if ($LASTEXITCODE) { $failed++ }
+          }
+          if ($failed) { throw "$failed comparison(s) failed" }
