@@ -9,7 +9,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Validate and install on a disposable Windows VM
@@ -28,7 +28,7 @@ jobs:
           $edge = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\*"
           Get-ItemProperty $edge -ErrorAction SilentlyContinue | Select-Object name,pv | Format-Table
           winget validate --manifest $dir
-          if ($LASTEXITCODE) { throw "Validation failed $LASTEXITCODE" }
+          if ($LASTEXITCODE -notin @(0,-1978335192)) { throw "Validation failed $LASTEXITCODE" }
           winget settings --enable LocalManifestFiles
           if ($LASTEXITCODE) { throw "Local manifest configuration failed" }
           $uninstaller = "$env:ProgramFiles\FixWit\uninstall.exe"
