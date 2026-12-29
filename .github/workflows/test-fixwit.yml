@@ -1,14 +1,69 @@
-name: Verify FixWit setup on Windows Server Core
+name: Verify FixWit 1.2.9 through WinGet
 on:
   push:
-    branches: [test-fixwit-win-100]
-permissions: {}
+    branches: [test-fixwit-win-129]
+permissions:
+  contents: read
 jobs:
   smoke:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Validate and install on a disposable Windows VM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          if (!(Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+            Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe
+          }
+          winget --version
+          if ($LASTEXITCODE) { throw "Missing WinGet" }
+          $dir = Resolve-Path ./manifest
+          $machine = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          Write-Host "Administrator:" $machine.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          $edge = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\*"
+          Get-ItemProperty $edge -ErrorAction SilentlyContinue | Select-Object name,pv | Format-Table
+          winget validate --manifest $dir
+          if ($LASTEXITCODE -notin @(0,-1978335192)) { throw "Validation failed $LASTEXITCODE" }
+          winget settings --enable LocalManifestFiles
+          if ($LASTEXITCODE) { throw "Local manifest configuration failed" }
+          $uninstaller = "$env:ProgramFiles\FixWit\uninstall.exe"
+          try {
+            winget install --manifest $dir --skip-dependencies --silent --disable-interactivity --accept-package-agreements --accept-source-agreements --verbose-logs
+            $result = $LASTEXITCODE
+            Write-Host ("WinGet exit: {0} (0x{0:X8})" -f $result)
+            $logDir = "$env:LOCALAPPDATA\Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\DiagOutputDir"
+            Get-ChildItem $logDir -Filter 'WinGet-*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 | Select-String -Pattern 'ShellExecute|Installer arguments|installer returned|installer failed|installer error|installer hash|exit code' | ForEach-Object { $_.Line.Substring(0,[Math]::Min($_.Line.Length,250)) }
+            $app = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\FixWit' -ErrorAction SilentlyContinue
+            $app | Select-Object DisplayName,Publisher,DisplayVersion | Format-List
+            if ($result -ne 0) { throw "WinGet install failed" }
+            if ($app.DisplayName -ne 'FixWit' -or $app.DisplayVersion -ne '1.2.9') { throw "Missing package registration" }
+            if ($app.Publisher -ne 'fixwit') { throw 'Publisher does not match manifest' }
+            foreach ($dll in 'vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll') {
+              if (!(Test-Path "$env:ProgramFiles\FixWit\$dll")) {throw "Missing bundled $dll"}
+            }
+            $service = Get-Service -Name FixWit
+            $service.WaitForStatus("Running", [TimeSpan]::FromSeconds(15))
+            Write-Host "Service running"
+            winget list --name FixWit --disable-interactivity --accept-source-agreements
+          } finally {
+            if (Test-Path $uninstaller) {
+              $r = Start-Process -FilePath $uninstaller -ArgumentList '/S', "_?=$env:ProgramFiles\FixWit" -PassThru -Wait
+              Write-Host "Uninstall exit:" $r.ExitCode
+              if ($r.ExitCode -ne 0) { throw "Uninstallation failed" }
+              if (Get-Service -Name FixWit -ErrorAction SilentlyContinue) { throw 'Service still installed' }
+            }
+            winget settings --disable LocalManifestFiles
+          }
+  server-core:
     runs-on: windows-2022
     timeout-minutes: 14
     steps:
-      - name: Compare the signed installer before and after installing the VC++ runtime
+      - name: Verify bundled runtime on clean Windows Server Core
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -17,8 +72,8 @@ jobs:
           $hash = '9C02C9ED120F671B900E6B9471D890E3B2414117A7E53F4AE2E855466FA2B7C9'
           Invoke-WebRequest "https://download.visualstudio.microsoft.com/download/pr/78d061c5-9ef3-42ab-98ed-3309d1095dc4/$hash/VC_redist.x64.exe" -OutFile vc.exe
           if ((Get-FileHash vc.exe).Hash -ne $hash) { throw 'Invalid VC++ redistributable hash' }
-          Invoke-WebRequest 'https://fixwit.app/download/FixWit-1.0.0-Setup.exe' -OutFile setup.exe
-          if ((Get-FileHash setup.exe).Hash -ne '36BBEEDD657F28A6A8E85AAA00961F46D62841E3E552913F3FE95EB0AF9E0F02') { throw 'Invalid FixWit hash' }
+          Invoke-WebRequest 'https://fixwit.app/download/FixWit-1.2.9-Setup.exe' -OutFile setup.exe
+          if ((Get-FileHash setup.exe).Hash -ne '423CC0A752D002A8A58E906F27C554D0CF6242BBF3DF593AB73575CFFAFEAE69') { throw 'Invalid FixWit hash' }
           Invoke-WebRequest 'https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/d12b912b-206f-4527-a4ae-0133f69b69e6/MicrosoftEdgeWebView2RuntimeInstallerX64.exe' -OutFile webview.exe
           if ((Get-FileHash webview.exe).Hash -ne '6CC7C2C8B4B220AAC1D593AA80B1BEC425933CFC5C57F2A0156409FC13580E01') { throw 'Invalid WebView2 hash' }
           if ((Get-AuthenticodeSignature .\setup.exe).Status -ne 'Valid') { throw 'Setup signature invalid' }
@@ -45,19 +100,15 @@ jobs:
           $dir = "$env:ProgramFiles\FixWit"
           if (!(Test-Path "$dir\fixwit-service.exe")) { throw 'No installed service binary' }
           Write-Host "Service registered: $([bool](Get-Service fixwit -ErrorAction SilentlyContinue))"
-          if ($WithRuntime -eq 0) {
-            if ($exit -ne 2) { throw 'Did not reproduce installer exit 2' }
-            & "$dir\fixwit-service.exe" install
-            Write-Host ('Service exit: {0} (0x{0:X8})' -f $LASTEXITCODE)
-            if ($LASTEXITCODE -ne -1073741515) { throw 'Did not reproduce missing DLL error' }
-          } else {
-            if ($exit -ne 0) { throw 'Installer failed with VC++' }
+          foreach ($dll in 'vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll') {
+            if (!(Test-Path "$dir\$dll")) {throw "Missing bundled $dll"}
+          }
+          if ($exit -ne 0) { throw 'Silent install failed' }
             (Get-Service fixwit).WaitForStatus('Running',[TimeSpan]::FromSeconds(15))
             Write-Host 'Service running'
             if ((Invoke-SetupTest "$dir\uninstall.exe" "/S _?=$dir") -ne 0) { throw 'Uninstall failed' }
             if (Get-Service fixwit -ErrorAction SilentlyContinue) { throw 'Service still registered' }
             Write-Host 'Service removed'
-          }
           '@ | Set-Content compare.ps1 -Encoding ascii
           if ((Get-Service docker).StartType -eq 'Disabled') { Set-Service docker -StartupType Manual }
           Start-Service docker
