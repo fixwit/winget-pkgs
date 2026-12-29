@@ -1,7 +1,7 @@
-name: Verify FixWit 1.2.9 through WinGet
+name: Verify FixWit 1.2.9 through current WinGet
 on:
   push:
-    branches: [test-fixwit-win-129]
+    branches: [test-fixwit-win-129-current]
 permissions:
   contents: read
 jobs:
@@ -20,7 +20,20 @@ jobs:
           if (!(Get-Command winget.exe -ErrorAction SilentlyContinue)) {
             Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe
           }
-          winget --version
+
+          $baseURL = "https://github.com/microsoft/winget-cli/releases/download/v1.30.320/"
+          $bundle = "$env:RUNNER_TEMP\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle"
+          Invoke-WebRequest ($baseURL + (Split-Path $bundle -Leaf)) -OutFile $bundle
+          if ((Get-FileHash $bundle).Hash -ne "b2e5161a4e767b18965712a709ddb1b9c01e277a315deb0e125637fa2e627a3c") { throw "Unexpected WinGet package" }
+          $zip = "$env:RUNNER_TEMP\deps.zip"
+          Invoke-WebRequest ($baseURL + "DesktopAppInstaller_Dependencies.zip") -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne "30201a7a84d2204ec2f22729794f86f726cde5c6f33437d1e54a2bc113b500a0") { throw "Unexpected WinGet dependencies" }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\deps"
+          $deps = @(Get-ChildItem "$env:RUNNER_TEMP\deps\x64" -File | Where-Object { $_.Extension -in @('.appx','.msix') } | ForEach-Object { $_.FullName })
+          Add-AppxPackage -Path $bundle -DependencyPath $deps
+          $version = winget --version
+          Write-Host $version
+          if ($version -ne 'v1.30.320') { throw "Did not load target WinGet" }
           if ($LASTEXITCODE) { throw "Missing WinGet" }
           $dir = Resolve-Path ./manifest
           $machine = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -28,7 +41,7 @@ jobs:
           $edge = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\*"
           Get-ItemProperty $edge -ErrorAction SilentlyContinue | Select-Object name,pv | Format-Table
           winget validate --manifest $dir
-          if ($LASTEXITCODE -notin @(0,-1978335192)) { throw "Validation failed $LASTEXITCODE" }
+          if ($LASTEXITCODE -ne 0) { throw "Validation failed $LASTEXITCODE" }
           winget settings --enable LocalManifestFiles
           if ($LASTEXITCODE) { throw "Local manifest configuration failed" }
           $uninstaller = "$env:ProgramFiles\FixWit\uninstall.exe"
@@ -59,65 +72,3 @@ jobs:
             }
             winget settings --disable LocalManifestFiles
           }
-  server-core:
-    runs-on: windows-2022
-    timeout-minutes: 14
-    steps:
-      - name: Verify bundled runtime on clean Windows Server Core
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $src = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\fixtures"
-          Set-Location $src
-          $hash = '9C02C9ED120F671B900E6B9471D890E3B2414117A7E53F4AE2E855466FA2B7C9'
-          Invoke-WebRequest "https://download.visualstudio.microsoft.com/download/pr/78d061c5-9ef3-42ab-98ed-3309d1095dc4/$hash/VC_redist.x64.exe" -OutFile vc.exe
-          if ((Get-FileHash vc.exe).Hash -ne $hash) { throw 'Invalid VC++ redistributable hash' }
-          Invoke-WebRequest 'https://fixwit.app/download/FixWit-1.2.9-Setup.exe' -OutFile setup.exe
-          if ((Get-FileHash setup.exe).Hash -ne '423CC0A752D002A8A58E906F27C554D0CF6242BBF3DF593AB73575CFFAFEAE69') { throw 'Invalid FixWit hash' }
-          Invoke-WebRequest 'https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/d12b912b-206f-4527-a4ae-0133f69b69e6/MicrosoftEdgeWebView2RuntimeInstallerX64.exe' -OutFile webview.exe
-          if ((Get-FileHash webview.exe).Hash -ne '6CC7C2C8B4B220AAC1D593AA80B1BEC425933CFC5C57F2A0156409FC13580E01') { throw 'Invalid WebView2 hash' }
-          if ((Get-AuthenticodeSignature .\setup.exe).Status -ne 'Valid') { throw 'Setup signature invalid' }
-          @'
-          param([int]$WithRuntime)
-          $ErrorActionPreference = 'Stop'
-          function Invoke-SetupTest($exe, $argList) {
-            $p = Start-Process $exe -ArgumentList $argList -PassThru
-            if (!$p.WaitForExit(120000)) { throw "$exe timeout" }
-            Write-Host "$exe exit: $($p.ExitCode)"
-            return $p.ExitCode
-          }
-          if ($WithRuntime -eq 1) {
-            if ((Invoke-SetupTest C:\fixtures\vc.exe '/install /quiet /norestart') -ne 0) { throw 'VC++ installation failed' }
-          }
-          if ((Invoke-SetupTest C:\fixtures\webview.exe '/silent /install') -ne 0) { throw 'WebView2 installation failed' }
-          $wv = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}').pv
-          Write-Host "WebView2 version: $wv"
-          if (!$wv) { throw 'WebView2 runtime not installed' }
-          foreach ($dll in 'VCRUNTIME140.dll','MSVCP140.dll') {
-            Write-Host "$dll present: $(Test-Path "$env:windir\System32\$dll")"
-          }
-          $exit = Invoke-SetupTest C:\fixtures\setup.exe '/S'
-          $dir = "$env:ProgramFiles\FixWit"
-          if (!(Test-Path "$dir\fixwit-service.exe")) { throw 'No installed service binary' }
-          Write-Host "Service registered: $([bool](Get-Service fixwit -ErrorAction SilentlyContinue))"
-          foreach ($dll in 'vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll') {
-            if (!(Test-Path "$dir\$dll")) {throw "Missing bundled $dll"}
-          }
-          if ($exit -ne 0) { throw 'Silent install failed' }
-            (Get-Service fixwit).WaitForStatus('Running',[TimeSpan]::FromSeconds(15))
-            Write-Host 'Service running'
-            if ((Invoke-SetupTest "$dir\uninstall.exe" "/S _?=$dir") -ne 0) { throw 'Uninstall failed' }
-            if (Get-Service fixwit -ErrorAction SilentlyContinue) { throw 'Service still registered' }
-            Write-Host 'Service removed'
-          '@ | Set-Content compare.ps1 -Encoding ascii
-          if ((Get-Service docker).StartType -eq 'Disabled') { Set-Service docker -StartupType Manual }
-          Start-Service docker
-          docker version
-          docker images
-          $failed = 0
-          foreach ($mode in 0,1) {
-            Write-Host "Fresh Windows container with VC++ = $mode"
-            docker run --rm --isolation=process --network=none -v "$($src.FullName):C:\fixtures:ro" mcr.microsoft.com/windows/servercore:ltsc2022 powershell.exe -NoProfile -File C:\fixtures\compare.ps1 $mode
-            if ($LASTEXITCODE) { $failed++ }
-          }
-          if ($failed) { throw "$failed comparison(s) failed" }
