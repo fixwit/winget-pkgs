@@ -1,7 +1,7 @@
-name: Verify FixWit 1.2.9 through current WinGet
+name: Verify FixWit 1.2.20 through current WinGet
 on:
   push:
-    branches: [test-fixwit-win-129-current]
+    branches: [test-fixwit-win-1220-current]
 permissions:
   contents: read
 jobs:
@@ -54,7 +54,7 @@ jobs:
             $app = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\FixWit' -ErrorAction SilentlyContinue
             $app | Select-Object DisplayName,Publisher,DisplayVersion | Format-List
             if ($result -ne 0) { throw "WinGet install failed" }
-            if ($app.DisplayName -ne 'FixWit' -or $app.DisplayVersion -ne '1.2.9') { throw "Missing package registration" }
+            if ($app.DisplayName -ne 'FixWit' -or $app.DisplayVersion -ne '1.2.20') { throw "Missing package registration" }
             if ($app.Publisher -ne 'fixwit') { throw 'Publisher does not match manifest' }
             foreach ($dll in 'vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll') {
               if (!(Test-Path "$env:ProgramFiles\FixWit\$dll")) {throw "Missing bundled $dll"}
